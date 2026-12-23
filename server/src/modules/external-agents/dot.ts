@@ -2,7 +2,7 @@ import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
 import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
-import { createNativeExternalBroker, GROK_CONNECTED_RECEIPT_WAIT_MS, type GrokReplyWait } from "./native-broker.js";
+import { createNativeExternalBroker, GROK_CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
 import { createGrokIntakeOfferWait, grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
@@ -16,13 +16,13 @@ import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotE
 import { updateAgentConfigurationInTransaction } from "../../services/agent-configuration-transaction.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNull, notExists, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE, setAgentAvatarSchema, type SetAgentAvatarInput } from "@paperclipai/shared";
 import { setAgentProfileAvatar } from "../../services/agent-profile-avatar.js";
-import { consumeDotHistoryReceipt, hasUnreadGrokChatFeedback, publishDeferredGrokChatFeedback } from "../../services/dot-assignment-follow-up.js";
+import { consumeDotHistoryReceipt, directGrokChatCommentCondition, hasUnreadGrokChatFeedback, publishDeferredGrokChatFeedback } from "../../services/dot-assignment-follow-up.js";
 import { getStorageService } from "../../storage/index.js";
-import { agents, companies, heartbeatRuns, issues, issueAttachments, issueComments, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
+import { agents, companies, heartbeatRuns, issues, issueComments, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
   mcpEventSubscriptions, dotAgentBindings as bindings, dotRunnerAssignments as assignments,
   dotRunnerOperations as operations, dotMailboxItems as mailbox, grokBotRoutines, type Db } from "@paperclipai/db";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG, externalOperationDigest, type DotBindingSnapshot, type ExternalProviderPort, type ExternalProviderOperation } from "../../vendor/paperclip-runner/index.js";
@@ -34,7 +34,6 @@ import { logActivity } from "../../services/activity-log.js";
 import { authorizationService } from "../../services/authorization.js";
 import { canConfigureAgentConnection } from "../agent-lifecycle/index.js";
 import { issueService } from "../../services/issues.js";
-import { directHumanCommentCondition } from "../../services/issue-participation.js";
 import { deriveCommentId, extractWakeCommentIds } from "../run-dispatch/index.js";
 import { READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "../../services/native-runtime/current-wake-comments.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
@@ -149,8 +148,9 @@ const GROK_CHAT_REPLY_INSTRUCTIONS =
   "For a self-contained reply in this accepted chat, use these steps in place of earlier inbox and finish instructions. " +
   "If feedback.status is feedback_required, read get_task_history through paperclip_grok_tool and incorporate the feedback. " +
   `Call paperclip_grok_tool({assignmentId, requestId: finishRequestId, name: "${GROK_REPORT_AND_FINISH}", arguments: {reportRequestId, report: {name: "paperclip_finish", arguments: reportArguments}}}). ` +
-  "If replyReport is present and all criteria are satisfied, set its arguments.summary to your exact reply and use it as report. " +
-  "Use the usual completion report arguments, or use paperclip_block with its usual arguments when needed. Use distinct stable UUIDs for the report and finish. " +
+  "Use the usual completion report arguments, or use paperclip_block with its usual arguments when needed. " +
+  "If the offer supplies replyReport and all criteria are satisfied, set its arguments.summary to your exact reply and use it as report. " +
+  "Use distinct stable UUIDs for the report and finish. " +
   "The combined call checks for new assignment feedback, so skip the separate final inbox call for this short reply. " +
   "If phase is feedback, read task history and update the report before trying again. For a pending report, check the report request ID with paperclip_grok_operation_status. When accepted, repeat the same tool call with the same IDs and report. " +
   "For a pending finish, check the finish request ID. After a lost response, check the finish request ID first, then the report request ID if no finish exists. Reconcile an unknown outcome before continuing. " +
@@ -199,20 +199,9 @@ async function isDirectOperatorChatMessage(
     || extractWakeCommentIds(context).length > 1) return false;
   const commentId = z.uuid().safeParse(deriveCommentId(context));
   if (!commentId.success) return false;
-  const generation = issue.conversationSessionGeneration;
   const [message] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.id, commentId.data), eq(issueComments.issueId, issue.id),
-    eq(issueComments.companyId, binding.companyId), eq(issueComments.authorUserId, binding.operatorId),
-    eq(issueComments.origin, "comment"), isNull(issueComments.deletedAt),
-    isNull(issueComments.derivedCreatedByRunId), isNull(issueComments.onBehalfOfUserId),
-    generation === 0
-      ? or(eq(issueComments.conversationSessionGeneration, generation), isNull(issueComments.conversationSessionGeneration))
-      : eq(issueComments.conversationSessionGeneration, generation),
-    directHumanCommentCondition({ scopedIssueIds: [issue.id] }),
-    notExists(db.select({ id: issueAttachments.id }).from(issueAttachments).where(and(
-      eq(issueAttachments.companyId, binding.companyId), eq(issueAttachments.issueId, issue.id),
-      eq(issueAttachments.issueCommentId, commentId.data),
-    ))),
+    eq(issueComments.id, commentId.data),
+    directGrokChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration),
   ));
   return Boolean(message);
 }
@@ -628,7 +617,7 @@ function createBroker(db: Db) {
       requestId: string,
       reportRequestId: string,
       report: z.infer<typeof grokInlineReportSchema>,
-      wait?: GrokReplyWait,
+      wait?: NativeOperationOptions,
     ): Promise<Record<string, unknown>> {
       await authorizeAcceptedGrokAssignment(principal, assignmentId);
       const receipt = await nativeBroker.submitInlineGrokReport(principal, assignmentId, reportRequestId, report, wait);
@@ -652,7 +641,7 @@ function createBroker(db: Db) {
       const current = await authorizeAssignment(principal, assignmentId);
       if (!current.issue || !await canCombineGrokChatReply(current)) return receipt;
       await publishGrokFeedback(principal, current.binding, assignmentId);
-      const unread = await hasUnreadGrokChatFeedback(db, current.binding, assignmentId, current.issue.id);
+      const unread = await hasUnreadGrokChatFeedback(db, current.binding, assignmentId, current.issue);
       await authorizeAcceptedGrokAssignment(principal, assignmentId);
       return { ...receipt, feedback: unread
         ? { status: "feedback_required", message: GROK_FEEDBACK_REQUIRED }
@@ -675,7 +664,7 @@ function createBroker(db: Db) {
             const queryDb = tx as unknown as Db;
             const latest = await authorizeAcceptedGrokAssignment(principal, assignmentId, queryDb);
             if (!latest.issue || !await canCombineGrokChatReply(latest, queryDb)) throw fail("Use the usual completion tools for this assignment.");
-            if (await hasUnreadGrokChatFeedback(queryDb, latest.binding, assignmentId, latest.issue.id)) {
+            if (await hasUnreadGrokChatFeedback(queryDb, latest.binding, assignmentId, latest.issue)) {
               throw new GrokChatFeedbackRequired();
             }
           },

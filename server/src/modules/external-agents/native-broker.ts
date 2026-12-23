@@ -29,7 +29,7 @@ const STORES = {
 type Provider=keyof typeof STORES;
 type Database=Db|ExternalAdmissionTransaction;
 export const GROK_CONNECTED_RECEIPT_WAIT_MS = 12_000;
-export type GrokReplyWait = {
+export type NativeOperationOptions = {
   deadline: number;
   beforeReserve?: (tx: ExternalAdmissionTransaction) => Promise<void>;
 };
@@ -210,7 +210,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       else throw error;
     }
   }
-  async function reserveNativeOperation(subject:S,authority:Authority,command:ExternalProviderOperation,proof?:{continuationReceiptId:string;continuationPersisted:true},beforeReserve?:GrokReplyWait["beforeReserve"]) {
+  async function reserveNativeOperation(subject:S,authority:Authority,command:ExternalProviderOperation,proof?:{continuationReceiptId:string;continuationPersisted:true},beforeReserve?:NativeOperationOptions["beforeReserve"]) {
     const id=authority.assignment.id;
     return db.transaction(tx=>withExecutionAdmission(tx,authority.binding.companyId,authority.binding.agentId,authority.assignment.runId,async()=>{
       const b=await currentBinding(tx,authority.binding.id,authority.binding.generation);await assertCurrentAuthority(tx,b);
@@ -248,21 +248,21 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       if(!created)throw conflict("Operation reservation failed.");return created;
     }));
   }
-  async function operation(subject:S,id:string,requestId:string,action:ExternalProviderOperation["action"],input:Record<string,unknown>,proof?:{continuationReceiptId:string;continuationPersisted:true},grokReplyWait?:GrokReplyWait) {
+  async function operation(subject:S,id:string,requestId:string,action:ExternalProviderOperation["action"],input:Record<string,unknown>,proof?:{continuationReceiptId:string;continuationPersisted:true},options?:NativeOperationOptions) {
     const authority=await identity.authorize(subject,id),{binding:b,assignment:a}=authority;
     if(!z.uuid().safeParse(requestId).success||Buffer.byteLength(JSON.stringify(input))>256*1024)throw conflict("Use a UUID requestId and bounded arguments.");
     if(provider==="openai_dot"&&["request_user_input","consume_input"].includes(action))throw forbidden("Dot-family runtime questions remain disabled.");
     if(action==="request_user_input")parsePaperclipQuestionSet(input.questionSet);
     if(action==="renew"&&(!Number.isSafeInteger(input.expiresAtUnixMs)||Number(input.expiresAtUnixMs)<=Date.now()||Number(input.expiresAtUnixMs)>Date.now()+2*60*60_000||Number(input.expiresAtUnixMs)>a.createdAt.getTime()+24*60*60_000))throw conflict("Renewal must stay within the two-hour rolling and 24-hour total lease bounds.");
     const command:ExternalProviderOperation={requestId,bindingId:b.id,bindingGeneration:b.generation,runId:a.runId,normalizedSessionId:a.normalizedSessionId,turnId:a.turnId,assignmentRevision:a.revision,action,input,digest:externalOperationDigest(action,input)};
-    const reserved=await reserveNativeOperation(subject,authority,command,proof,grokReplyWait?.beforeReserve);
+    const reserved=await reserveNativeOperation(subject,authority,command,proof,options?.beforeReserve);
     if(store.replay.some(status=>status===reserved.status))void forward(reserved).catch(()=>{});
     const runnerConnected = () => ports.get(a.runId)?.isRunnerConnected?.() === true;
     const waitForCommit = provider === "openai_dot" && b.providerKind === "grok_bot" &&
-      (action === "accept" || action === "tool" || (action === "finish" && grokReplyWait !== undefined)) && runnerConnected();
+      (action === "accept" || action === "tool" || (action === "finish" && options !== undefined)) && runnerConnected();
     const waitStartedAt = performance.now();
     const deadline = Math.min(waitStartedAt + (waitForCommit ? GROK_CONNECTED_RECEIPT_WAIT_MS : 1_500),
-      grokReplyWait?.deadline ?? Infinity);
+      options?.deadline ?? Infinity);
     const observer = waitForCommit ? receiptSignals.observe(reserved.id) : null;
     try {
       for (;;) {
@@ -470,7 +470,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
   }
   return {
     operation, operationStatus, port,
-    submitInlineGrokReport: (subject:S, assignmentId:string, requestId:string, report:Record<string,unknown>, wait?:GrokReplyWait) =>
+    submitInlineGrokReport: (subject:S, assignmentId:string, requestId:string, report:Record<string,unknown>, wait?:NativeOperationOptions) =>
       operation(subject, assignmentId, requestId, "tool", report, undefined, wait),
     revokeRun:async(runId:string)=>{await ports.get(runId)?.revoke?.().catch(()=>{});},
   };
